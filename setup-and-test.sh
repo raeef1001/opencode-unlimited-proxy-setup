@@ -41,6 +41,24 @@ if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; f
 section() { printf '\n=== %s ===\n' "$*"; }
 kv() { printf '%-30s %s\n' "$1" "$2"; }
 
+# Space-separated list of distinct egress /64 blocks registered so far,
+# parsed from the engine log (binary mode: logs/engine.log, else docker logs).
+seen_blocks() {
+    if [ "${MODE:-docker}" = "binary" ]; then
+        [ -f "$LOGS/engine.log" ] && grep -oE 'ready at [0-9a-fA-F:]+' "$LOGS/engine.log" 2>/dev/null | awk '{print $3}'
+    else
+        docker logs ofu-engine 2>&1 | grep -oE 'ready at [0-9a-fA-F:]+' | awk '{print $3}'
+    fi | python3 -c '
+import sys
+seen = []
+for line in sys.stdin:
+    a = line.strip()
+    if a:
+        p = ":".join(a.split(":")[:4]) + "::/64"
+        if p not in seen: seen.append(p)
+print(" ".join(seen))'
+}
+
 # ---------------------------------------------------------------- setup
 section "0. Server setup"
 kv "Setup folder" "$ROOT_DIR"
@@ -421,7 +439,14 @@ kv "Ping model" "${MODEL:-<none>}"
 PING_OK=0
 PING_TIME=""
 if [ -n "$MODEL" ]; then
-    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    # Test exits one by one: after each failure, wait until a NEW distinct
+    # /64 block has registered before the next try, so successive attempts
+    # never keep hitting only the same burned exits. (The gateway API has
+    # no "use this exact exit" parameter; the engine also rotates exits
+    # internally on 429 within each request.)
+    SEEN_BLOCKS="$(seen_blocks)"
+    echo "  Exit blocks already registered: ${SEEN_BLOCKS:-<none yet>}"
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
         code="$(curl -s -m 120 -o "$LOGS/ping-body.json" -w '%{http_code} %{time_total}' \
             "$BASE/v1/chat/completions" \
             -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -442,7 +467,25 @@ PY
         case "$ans" in
             *PONG*) PING_OK=1; PING_TIME="$secs"; break ;;
         esac
-        sleep 20   # fresh exits register on wall-clock time, not per-request
+        echo "  -> waiting for a NEW exit block to register (up to 45s)..."
+        NEW_BLOCK=""
+        for _ in $(seq 1 9); do
+            sleep 5
+            CUR_BLOCKS="$(seen_blocks)"
+            for b in $CUR_BLOCKS; do
+                case " $SEEN_BLOCKS " in
+                    *" $b "*) ;;
+                    *) NEW_BLOCK="$b"; break ;;
+                esac
+            done
+            [ -n "$NEW_BLOCK" ] && break
+        done
+        if [ -n "$NEW_BLOCK" ]; then
+            echo "  -> new exit block registered: $NEW_BLOCK - testing with it next"
+        else
+            echo "  -> no new block yet (registration may be paused) - continuing anyway"
+        fi
+        SEEN_BLOCKS="$(seen_blocks)"
     done
 fi
 

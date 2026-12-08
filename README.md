@@ -93,7 +93,8 @@ cd .. && rm -rf opencode-unlimited-proxy-setup   # from the parent folder
 
 - **`429 FreeUsageLimitError`** — daily quota for that egress block
   (resets 00:00 UTC). The setup script waits for the pool to warm up
-  and retries the ping 12 times (20s apart) while exits rotate. If it still fails,
+  and tests exits one by one (after each `429` it waits for a
+  brand-new `/64` block to register before the next try). If it still fails,
   check the pool size in `GET /healthz` (`warp.active`/`standby`) and
   the engine log (`logs/engine.log` in binary mode) for registration
   pauses, then raise `WARP_POOL_SIZE` in `stack/.env` and re-run
