@@ -417,6 +417,17 @@ MODEL_COUNT=0
 for _ in $(seq 1 12); do
     curl -s -m 30 "$BASE/v1/models" -H "Authorization: Bearer $KEY" > "$LOGS/models.json" || true
     MODEL_COUNT="$(python3 -c 'import json; print(len(json.load(open("'$LOGS/models.json'")).get("data",[])))' 2>/dev/null || echo 0)"
+MODEL2="$(python3 - "$LOGS/models.json" <<'PY'
+import json, sys
+try:
+    ids = [m["id"] for m in json.load(open(sys.argv[1])).get("data", [])]
+except Exception:
+    ids = []
+pref = ["deepseek-v4.1-flash-free", "big-pickle", "mimo-v2.6-flash-free", "tinsel-alpha-free"]
+ordered = [p for p in pref if p in ids] + [i for i in ids if i not in pref]
+print(ordered[1] if len(ordered) > 1 else (ordered[0] if ordered else ""))
+PY
+)"
     [ "${MODEL_COUNT:-0}" -gt 0 ] 2>/dev/null && break
     sleep 10   # fresh engine: catalogue refresh lands asynchronously
 done
@@ -447,6 +458,10 @@ if [ -n "$MODEL" ]; then
     SEEN_BLOCKS="$(seen_blocks)"
     echo "  Exit blocks already registered: ${SEEN_BLOCKS:-<none yet>}"
     for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if [ "$attempt" = "6" ] && [ -n "$MODEL2" ] && [ "$MODEL2" != "$MODEL" ]; then
+            echo "  -> primary model exhausted on all fresh blocks; switching ping model to $MODEL2"
+            MODEL="$MODEL2"
+        fi
         code="$(curl -s -m 120 -o "$LOGS/ping-body.json" -w '%{http_code} %{time_total}' \
             "$BASE/v1/chat/completions" \
             -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -467,9 +482,9 @@ PY
         case "$ans" in
             *PONG*) PING_OK=1; PING_TIME="$secs"; break ;;
         esac
-        echo "  -> waiting for a NEW exit block to register (up to 45s)..."
+        echo "  -> waiting for a NEW exit block to register (up to 75s; registrations pause 60s when rate-limited)..."
         NEW_BLOCK=""
-        for _ in $(seq 1 9); do
+        for _ in $(seq 1 15); do
             sleep 5
             CUR_BLOCKS="$(seen_blocks)"
             for b in $CUR_BLOCKS; do
