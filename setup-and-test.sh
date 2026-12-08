@@ -42,6 +42,34 @@ if [ ! -f "$STACK/docker-compose.yml" ]; then
     exit 1
 fi
 
+# Preflight: fail early with install instructions, not a cryptic error later.
+MISSING=0
+for cmd in docker curl python3 openssl; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "MISSING: $cmd"
+        MISSING=1
+    fi
+done
+if command -v docker >/dev/null 2>&1 && ! docker compose version >/dev/null 2>&1; then
+    echo "MISSING: docker compose plugin"
+    MISSING=1
+fi
+if [ "$MISSING" = "1" ]; then
+    cat <<'EOF'
+
+Install Docker first. On Debian/Ubuntu, as root:
+
+  curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh
+  systemctl enable --now docker        # if systemd is available
+  docker --version && docker compose version
+
+Other systems: https://docs.docker.com/engine/install/
+
+Then run this script again.
+EOF
+    exit 1
+fi
+
 # Pick a free loopback port at/above $1 (used only for a fresh .env).
 pick_port() {
     p="$1"

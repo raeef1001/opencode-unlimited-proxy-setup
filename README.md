@@ -11,6 +11,8 @@ Based on [ebouther/opencode-unlimited-proxy](https://github.com/ebouther/opencod
 
 - Linux server (amd64/arm64)
 - Docker Engine + Compose v2, `git`, `curl`, `python3`, `openssl`
+  - Debian/Ubuntu install (as root):
+    `curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh`
 - Outbound TCP 443 and UDP 2408
 - Recommended: a routed IPv6 `/64` (check with
   `ip -6 addr show scope global`). Each WARP exit then gets its own
