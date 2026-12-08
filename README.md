@@ -92,8 +92,12 @@ cd .. && rm -rf opencode-unlimited-proxy-setup   # from the parent folder
 ## If something fails
 
 - **`429 FreeUsageLimitError`** — daily quota for that egress block
-  (resets 00:00 UTC). Wait, or raise `WARP_POOL_SIZE` in `stack/.env`
-  and restart the stack.
+  (resets 00:00 UTC). The setup script waits for the pool to warm up
+  and retries the ping 15 times while exits rotate. If it still fails,
+  check the pool size in `GET /healthz` (`warp.active`/`standby`) and
+  the engine log (`logs/engine.log` in binary mode) for registration
+  pauses, then raise `WARP_POOL_SIZE` in `stack/.env` and re-run
+  (binary mode restarts the engine to apply it).
 - **`403 FreeTierError`** — read the message, not just the code.
   `python3 scripts/gate-probe.py` tells a moved fingerprint gate apart
   from a region block and quota exhaustion.

@@ -213,7 +213,7 @@ WEBUI_USERNAME=admin
 WEBUI_PASSWORD=$PASS
 LISTEN_PORT=$API_PORT
 WEBUI_PORT=$WEBUI_PORT
-WARP_POOL_SIZE=4
+WARP_POOL_SIZE=8
 WARP_SOURCE_IPV6=
 EOF
     chmod 600 "$STACK/.env"
@@ -266,18 +266,22 @@ except Exception: pass
 json.dump(c, open(dst, "w"), indent=2)
 PY
     if curl -s -m 3 "$BASE/healthz" >/dev/null 2>&1; then
-        echo "Engine binary already running at $BASE"
-    else
-        echo "Starting engine binary (no Docker)..."
-        if command -v setsid >/dev/null 2>&1; then
-            nohup setsid "$BIN_DIR/opencode2api" -config "$DATA_DIR/config.json" >"$LOGS/engine.log" 2>&1 </dev/null &
-        else
-            nohup "$BIN_DIR/opencode2api" -config "$DATA_DIR/config.json" >"$LOGS/engine.log" 2>&1 </dev/null &
+        echo "Engine binary already running at $BASE - restarting it to apply the current config..."
+        if [ -f "$DATA_DIR/engine.pid" ]; then
+            kill "$(cat "$DATA_DIR/engine.pid")" >/dev/null 2>&1 || true
         fi
-        for _ in $(seq 1 15); do curl -s -m 3 "$BASE/healthz" >/dev/null 2>&1 && break; sleep 2; done
-        EPID="$(ss -ltnp 2>/dev/null | grep ":${API_PORT} " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
-        if [ -n "$EPID" ]; then echo "$EPID" > "$DATA_DIR/engine.pid"; echo "Engine binary pid: $EPID"; fi
+        sleep 3
+        curl -s -m 3 "$BASE/healthz" >/dev/null 2>&1 && { EPID="$(ss -ltnp 2>/dev/null | grep ":${API_PORT} " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"; [ -n "$EPID" ] && kill "$EPID" >/dev/null 2>&1 || true; sleep 3; }
     fi
+    echo "Starting engine binary (no Docker)..."
+    if command -v setsid >/dev/null 2>&1; then
+        nohup setsid "$BIN_DIR/opencode2api" -config "$DATA_DIR/config.json" >"$LOGS/engine.log" 2>&1 </dev/null &
+    else
+        nohup "$BIN_DIR/opencode2api" -config "$DATA_DIR/config.json" >"$LOGS/engine.log" 2>&1 </dev/null &
+    fi
+    for _ in $(seq 1 15); do curl -s -m 3 "$BASE/healthz" >/dev/null 2>&1 && break; sleep 2; done
+    EPID="$(ss -ltnp 2>/dev/null | grep ":${API_PORT} " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+    if [ -n "$EPID" ]; then echo "$EPID" > "$DATA_DIR/engine.pid"; echo "Engine binary pid: $EPID"; fi
 }
 if [ "$MODE" = "binary" ]; then
     STOP_HINT="kill \"\$(cat $ROOT_DIR/engine-data/engine.pid 2>/dev/null)\""
@@ -377,6 +381,18 @@ EOF
 
 # ------------------------------------------------------------------ ping
 section "3. Free-LLM ping test (through the isolated gateway)"
+echo "Warming up WARP pool (waiting for at least 2 exits, up to 60s)..."
+POOL_EXITS=0
+for _ in $(seq 1 12); do
+    POOL_EXITS="$(curl -s -m 10 "$BASE/healthz" 2>/dev/null | python3 -c 'import json,sys
+try:
+    w = json.load(sys.stdin).get("warp", {})
+    print(int(w.get("active", 0)) + int(w.get("standby", 0)))
+except Exception: print(0)' 2>/dev/null || echo 0)"
+    [ "${POOL_EXITS:-0}" -ge 2 ] 2>/dev/null && break
+    sleep 5
+done
+echo "Pool exits available (active+standby): $POOL_EXITS"
 curl -s -m 30 "$BASE/v1/models" -H "Authorization: Bearer $KEY" > "$LOGS/models.json" || true
 MODEL="$(python3 - "$LOGS/models.json" <<'PY'
 import json, sys
@@ -398,7 +414,7 @@ kv "Ping model" "${MODEL:-<none>}"
 PING_OK=0
 PING_TIME=""
 if [ -n "$MODEL" ]; then
-    for attempt in 1 2 3 4 5; do
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
         code="$(curl -s -m 120 -o "$LOGS/ping-body.json" -w '%{http_code} %{time_total}' \
             "$BASE/v1/chat/completions" \
             -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -419,7 +435,7 @@ PY
         case "$ans" in
             *PONG*) PING_OK=1; PING_TIME="$secs"; break ;;
         esac
-        sleep 8   # give the pool time to rotate off exhausted exits
+        sleep 10   # give the pool time to rotate/register a fresh exit
     done
 fi
 
