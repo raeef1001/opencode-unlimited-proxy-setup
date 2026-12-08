@@ -4,7 +4,9 @@
 # One-shot setup + test for opencode-unlimited-proxy on a fresh server:
 #   0. Auto-installs missing prerequisites on fresh Debian/Ubuntu
 #      (curl/python3/openssl/Docker+compose; needs root or sudo.
-#      Set OFU_NO_AUTOINSTALL=1 to disable.)
+#      Set OFU_NO_AUTOINSTALL=1 to disable.) Restricted containers
+#      where namespaces are not permitted automatically use the
+#      standalone engine binary instead (OFU_MODE=auto|docker|binary).
 #   1. Generates stack/.env if missing (random key/password, first free
 #      loopback ports from 8080/8081) and starts the gateway stack
 #   2. Shows this server's public IP(s)
@@ -91,6 +93,19 @@ ensure_daemon() {
     fi
     return 1
 }
+MODE="${OFU_MODE:-auto}"
+if [ "$MODE" = "auto" ]; then
+    MODE="docker"
+    if [ "$(id -u)" = "0" ] && ! unshare --mount true >/dev/null 2>&1; then
+        MODE="binary"
+        echo "Restricted container detected (unshare --mount is not permitted): using the standalone engine binary - Docker is not needed."
+    fi
+fi
+case "$MODE" in
+    docker|binary) ;;
+    *) echo "ERROR: OFU_MODE must be auto, docker or binary (got '$MODE')"; exit 1 ;;
+esac
+if [ "$MODE" = "docker" ]; then
 if ! bins_ok; then
     echo "Missing prerequisites (docker/compose/curl/python3/openssl) - installing..."
     if [ "${OFU_NO_AUTOINSTALL:-0}" = "1" ]; then
@@ -134,11 +149,12 @@ EOF
     exit 1
 fi
 if ! daemon_ok; then
-    echo "ERROR: Docker is installed but the daemon is not reachable (docker info fails)."
+    echo "Docker daemon is not reachable (docker info fails):"
     for f in "$LOGS"/dockerd*.log; do
         if [ -f "$f" ]; then echo "--- $f (last 30 lines) ---"; tail -30 "$f"; fi
     done
-    cat <<'EOF'
+    if [ "${OFU_MODE:-auto}" = "docker" ]; then
+        cat <<'EOF'
 
 This usually means the machine is an unprivileged container without
 systemd (PID 1 is not systemd), so dockerd cannot start normally.
@@ -148,9 +164,31 @@ Options:
        dockerd --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none
      If that stays up, run this script again.
 EOF
-    exit 1
+        exit 1
+    fi
+    echo "Falling back to the standalone engine binary (no Docker needed)."
+    MODE="binary"
+else
+    echo "Prerequisites OK (docker, compose, curl, python3, openssl; daemon reachable)."
 fi
-echo "Prerequisites OK (docker, compose, curl, python3, openssl; daemon reachable)."
+fi # end docker-mode prerequisites
+if [ "$MODE" = "binary" ]; then
+    BIN_MISSING=0
+    for cmd in curl python3 openssl; do
+        command -v "$cmd" >/dev/null 2>&1 || { echo "MISSING: $cmd"; BIN_MISSING=1; }
+    done
+    if [ "$BIN_MISSING" = "1" ] && command -v apt-get >/dev/null 2>&1 && [ "${OFU_NO_AUTOINSTALL:-0}" != "1" ]; then
+        $SUDO apt-get update
+        $SUDO apt-get install -y ca-certificates curl python3 openssl iproute2
+        BIN_MISSING=0
+        for cmd in curl python3 openssl; do command -v "$cmd" >/dev/null 2>&1 || BIN_MISSING=1; done
+    fi
+    if [ "$BIN_MISSING" = "1" ]; then
+        echo "ERROR: binary mode needs curl, python3 and openssl. Install them (e.g. apt-get install -y curl python3 openssl) and re-run."
+        exit 1
+    fi
+    echo "Prerequisites OK for binary mode (curl, python3, openssl; no Docker needed)."
+fi
 
 # Pick a free loopback port at/above $1 (used only for a fresh .env).
 pick_port() {
@@ -188,9 +226,76 @@ KEY="$(grep '^OPENCODE2API_SERVER_KEYS=' "$STACK/.env" | cut -d= -f2-)"
 API_PORT="$(grep '^LISTEN_PORT=' "$STACK/.env" | cut -d= -f2-)"; API_PORT="${API_PORT:-8080}"
 WEBUI_PORT="$(grep '^WEBUI_PORT=' "$STACK/.env" | cut -d= -f2-)"; WEBUI_PORT="${WEBUI_PORT:-8081}"
 BASE="http://127.0.0.1:$API_PORT"
-echo "Starting isolated stack (compose project: $PROJECT)..."
-(cd "$STACK" && docker compose -p "$PROJECT" up -d) >"$LOGS/compose-up.log" 2>&1 || {
-    echo "ERROR: docker compose up failed"; tail -20 "$LOGS/compose-up.log"; exit 1; }
+STOP_HINT="(cd \"$STACK\" && docker compose -p $PROJECT down -v)"
+start_binary() {
+    BIN_DIR="$ROOT_DIR/engine-bin"; DATA_DIR="$ROOT_DIR/engine-data"
+    mkdir -p "$BIN_DIR" "$DATA_DIR"
+    ENGINE_TAG="$(grep -oE 'opencode2api:v[0-9.]+' "$STACK/generate-compose.py" | head -1 | cut -d: -f2)"
+    ENGINE_TAG="${ENGINE_TAG:-v1.5.2}"
+    case "$(uname -m)" in
+        x86_64|amd64) ARCH=amd64 ;;
+        aarch64|arm64) ARCH=arm64 ;;
+        *) echo "ERROR: standalone binary not published for arch $(uname -m); use Docker mode (OFU_MODE=docker) on a VM/VPS."; exit 1 ;;
+    esac
+    ASSET="opencode2api_${ENGINE_TAG}_linux_${ARCH}.tar.gz"
+    if [ ! -x "$BIN_DIR/opencode2api" ]; then
+        echo "Downloading engine binary $ASSET ..."
+        curl -fsSL -o "$BIN_DIR/$ASSET" "https://github.com/jasonxu114514/opencode2api/releases/download/${ENGINE_TAG}/${ASSET}" || { echo "ERROR: binary download failed"; exit 1; }
+        curl -fsSL -o "$BIN_DIR/$ASSET.sha256" "https://github.com/jasonxu114514/opencode2api/releases/download/${ENGINE_TAG}/${ASSET}.sha256" && (cd "$BIN_DIR" && sha256sum -c "$ASSET.sha256") || echo "WARNING: engine binary checksum could not be verified"
+        tar -xzf "$BIN_DIR/$ASSET" -C "$BIN_DIR"
+        SRC_BIN="$(find "$BIN_DIR" -name opencode2api -type f | head -1)"
+        [ -n "$SRC_BIN" ] && cp "$SRC_BIN" "$BIN_DIR/opencode2api" && chmod +x "$BIN_DIR/opencode2api"
+    fi
+    [ -x "$BIN_DIR/opencode2api" ] || { echo "ERROR: engine binary missing after download"; exit 1; }
+    WARP_SRC="$(grep '^WARP_SOURCE_IPV6=' "$STACK/.env" | cut -d= -f2-)"
+    POOL_SZ="$(grep '^WARP_POOL_SIZE=' "$STACK/.env" | cut -d= -f2-)"; POOL_SZ="${POOL_SZ:-4}"
+    WEBUI_USER="$(grep '^WEBUI_USERNAME=' "$STACK/.env" | cut -d= -f2-)"; WEBUI_USER="${WEBUI_USER:-admin}"
+    WEBUI_PASS="$(grep '^WEBUI_PASSWORD=' "$STACK/.env" | cut -d= -f2-)"; WEBUI_PASS="${WEBUI_PASS:-changeme-changeme}"
+    python3 - "$STACK/config.json" "$DATA_DIR/config.json" "$KEY" "$API_PORT" "$WEBUI_PORT" "$WEBUI_USER" "$WEBUI_PASS" "$WARP_SRC" "$POOL_SZ" <<'PY'
+import json, sys
+src, dst, key, api_port, webui_port, wuser, wpass, warp_src, pool_sz = sys.argv[1:10]
+c = json.load(open(src))
+c["listen"] = f"127.0.0.1:{api_port}"
+c["server_keys"] = [key]
+c.setdefault("webui", {})["listen"] = f"127.0.0.1:{webui_port}"
+c["webui"]["username"] = wuser
+c["webui"]["password"] = wpass
+if warp_src: c.setdefault("warp", {})["source_ipv6"] = warp_src
+try: c.setdefault("warp", {})["pool_size"] = int(pool_sz)
+except Exception: pass
+json.dump(c, open(dst, "w"), indent=2)
+PY
+    if curl -s -m 3 "$BASE/healthz" >/dev/null 2>&1; then
+        echo "Engine binary already running at $BASE"
+    else
+        echo "Starting engine binary (no Docker)..."
+        if command -v setsid >/dev/null 2>&1; then
+            nohup setsid "$BIN_DIR/opencode2api" -config "$DATA_DIR/config.json" >"$LOGS/engine.log" 2>&1 </dev/null &
+        else
+            nohup "$BIN_DIR/opencode2api" -config "$DATA_DIR/config.json" >"$LOGS/engine.log" 2>&1 </dev/null &
+        fi
+        for _ in $(seq 1 15); do curl -s -m 3 "$BASE/healthz" >/dev/null 2>&1 && break; sleep 2; done
+        EPID="$(ss -ltnp 2>/dev/null | grep ":${API_PORT} " | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+        if [ -n "$EPID" ]; then echo "$EPID" > "$DATA_DIR/engine.pid"; echo "Engine binary pid: $EPID"; fi
+    fi
+}
+if [ "$MODE" = "binary" ]; then
+    STOP_HINT="kill \"\$(cat $ROOT_DIR/engine-data/engine.pid 2>/dev/null)\""
+    start_binary
+else
+    echo "Starting isolated stack (compose project: $PROJECT)..."
+    if ! (cd "$STACK" && docker compose -p "$PROJECT" up -d) >"$LOGS/compose-up.log" 2>&1; then
+        echo "docker compose up failed:"; tail -20 "$LOGS/compose-up.log"
+        if [ "${OFU_MODE:-auto}" != "docker" ]; then
+            echo "Falling back to the standalone engine binary (no Docker needed)..."
+            MODE="binary"
+            STOP_HINT="kill \"\$(cat $ROOT_DIR/engine-data/engine.pid 2>/dev/null)\""
+            start_binary
+        else
+            exit 1
+        fi
+    fi
+fi
 
 echo "Waiting for engine + WARP pool..."
 READY=0
@@ -207,7 +312,7 @@ ENGINE_VER="$(python3 -c 'import json; print(json.load(open("'$LOGS/healthz.json
 WARP_LINE="$(python3 -c 'import json; w=json.load(open("'$LOGS/healthz.json'")).get("warp",{}); print("active=%s standby=%s cooling=%s size=%s" % (w.get("active"), w.get("standby"), w.get("cooling"), w.get("size")))' 2>/dev/null || echo 'unknown')"
 if [ "$READY" != "1" ]; then
     echo "ERROR: WARP pool not ready (status: ${WARP_STATUS:-none}). Recent engine logs:"
-    docker logs ofu-engine 2>&1 | tail -20
+    if [ "$MODE" = "binary" ]; then tail -20 "$LOGS/engine.log" 2>/dev/null; else docker logs ofu-engine 2>&1 | tail -20; fi
     exit 1
 fi
 echo "Engine ready: version=$ENGINE_VER warp: $WARP_LINE"
@@ -222,7 +327,11 @@ kv "Gateway API (loopback only)" "$BASE/v1"
 kv "Gateway dashboard (loopback)" "http://127.0.0.1:$WEBUI_PORT"
 
 echo "Isolated system egress (WARP exits, from engine logs):"
-EGRESS="$(docker logs ofu-engine 2>&1 | grep -oE 'ready at [0-9a-fA-F:]+' | awk '{print $3}' | sort -u || true)"
+if [ "$MODE" = "binary" ]; then
+    EGRESS="$(grep -oE 'ready at [0-9a-fA-F:]+' "$LOGS/engine.log" 2>/dev/null | awk '{print $3}' | sort -u || true)"
+else
+    EGRESS="$(docker logs ofu-engine 2>&1 | grep -oE 'ready at [0-9a-fA-F:]+' | awk '{print $3}' | sort -u || true)"
+fi
 if [ -n "$EGRESS" ]; then
     printf '%s\n' "$EGRESS" | python3 -c '
 import sys
@@ -334,7 +443,7 @@ section "5. Open OpenCode with this gateway"
 if [ "$PING_OK" != "1" ]; then
     echo "Ping test did not pass - not launching OpenCode."
     echo "The gateway is still running at $BASE/v1 (see summary above; quota resets 00:00 UTC)."
-    echo "Stop it:  (cd \"$STACK\" && docker compose -p $PROJECT down -v)"
+    echo "Stop it:  $STOP_HINT"
     exit 1
 fi
 if [ "${NO_OPENCODE:-0}" = "1" ]; then

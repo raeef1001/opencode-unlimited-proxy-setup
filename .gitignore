@@ -1,4 +1,6 @@
 stack/.env
+engine-bin/
+engine-data/
 logs/
 opencode-home/
 .cache/

@@ -14,6 +14,10 @@ Based on [ebouther/opencode-unlimited-proxy](https://github.com/ebouther/opencod
   - Debian/Ubuntu: the setup script installs Docker automatically on a
     fresh server (as root). Manual install:
     `curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh`
+  - Restricted containers where Docker namespaces are not permitted:
+    the script detects this and automatically runs the standalone
+    engine binary instead — no Docker needed
+    (`OFU_MODE=auto|docker|binary`).
 - Outbound TCP 443 and UDP 2408
 - Recommended: a routed IPv6 `/64` (check with
   `ip -6 addr show scope global`). Each WARP exit then gets its own
@@ -99,8 +103,10 @@ cd .. && rm -rf opencode-unlimited-proxy-setup   # from the parent folder
   in `logs/dockerd*.log` — the machine is an unprivileged container
   without `NET_ADMIN`. The script retries dockerd with `--bridge=none`
   (this stack needs no bridge: engine and config-init both use host
-  networking). If dockerd still cannot start, use a VM/VPS with
-  systemd, or a privileged container.
+  networking). If dockerd still cannot start, or layer extraction
+  fails with `unshare: operation not permitted`, the script
+  automatically falls back to the standalone engine binary
+  (no Docker needed).
 - **Model not found / `410`** — the name was retired upstream. Query
   `/v1/models` and use a current name.
 
