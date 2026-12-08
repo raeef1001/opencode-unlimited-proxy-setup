@@ -354,7 +354,9 @@ fi
 
 # ------------------------------------------------------------ fingerprint
 section "2. Fingerprint the engine sends upstream (free tier)"
-python3 - "$STACK/config.json" "$ENGINE_VER" <<'PY'
+EFFECTIVE_CONFIG="$STACK/config.json"
+[ "$MODE" = "binary" ] && EFFECTIVE_CONFIG="$ROOT_DIR/engine-data/config.json"
+python3 - "$EFFECTIVE_CONFIG" "$ENGINE_VER" <<'PY'
 import json, sys
 c = json.load(open(sys.argv[1]))
 print(f"  Engine version (healthz) : {sys.argv[2]}")
@@ -393,7 +395,13 @@ except Exception: print(0)' 2>/dev/null || echo 0)"
     sleep 5
 done
 echo "Pool exits available (active+standby): $POOL_EXITS"
-curl -s -m 30 "$BASE/v1/models" -H "Authorization: Bearer $KEY" > "$LOGS/models.json" || true
+MODEL_COUNT=0
+for _ in $(seq 1 12); do
+    curl -s -m 30 "$BASE/v1/models" -H "Authorization: Bearer $KEY" > "$LOGS/models.json" || true
+    MODEL_COUNT="$(python3 -c 'import json; print(len(json.load(open("'$LOGS/models.json'")).get("data",[])))' 2>/dev/null || echo 0)"
+    [ "${MODEL_COUNT:-0}" -gt 0 ] 2>/dev/null && break
+    sleep 10   # fresh engine: catalogue refresh lands asynchronously
+done
 MODEL="$(python3 - "$LOGS/models.json" <<'PY'
 import json, sys
 try:
@@ -407,14 +415,13 @@ else:
     print(ids[0] if ids else "")
 PY
 )"
-MODEL_COUNT="$(python3 -c 'import json; print(len(json.load(open("'$LOGS/models.json'")).get("data",[])))' 2>/dev/null || echo 0)"
 kv "Models returned" "$MODEL_COUNT"
 kv "Ping model" "${MODEL:-<none>}"
 
 PING_OK=0
 PING_TIME=""
 if [ -n "$MODEL" ]; then
-    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
         code="$(curl -s -m 120 -o "$LOGS/ping-body.json" -w '%{http_code} %{time_total}' \
             "$BASE/v1/chat/completions" \
             -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -435,7 +442,7 @@ PY
         case "$ans" in
             *PONG*) PING_OK=1; PING_TIME="$secs"; break ;;
         esac
-        sleep 10   # give the pool time to rotate/register a fresh exit
+        sleep 20   # fresh exits register on wall-clock time, not per-request
     done
 fi
 
@@ -459,6 +466,10 @@ section "5. Open OpenCode with this gateway"
 if [ "$PING_OK" != "1" ]; then
     echo "Ping test did not pass - not launching OpenCode."
     echo "The gateway is still running at $BASE/v1 (see summary above; quota resets 00:00 UTC)."
+    echo "Leave it running for a few minutes - fresh WARP exits keep registering in"
+    echo "the background - then run this script again. To see why exits are scarce:"
+    echo "  grep warp $LOGS/engine.log | tail -15   (binary mode)"
+    echo "  python3 scripts/gate-probe.py          (tests your direct exit)"
     echo "Stop it:  $STOP_HINT"
     exit 1
 fi

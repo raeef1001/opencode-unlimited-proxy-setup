@@ -22,7 +22,7 @@
     "anonymous": "https://opencode.ai/inference"
   },
   "retry": {
-    "max_attempts": 6,
+    "max_attempts": 12,
     "timeout_seconds": 180
   },
   "models": {
