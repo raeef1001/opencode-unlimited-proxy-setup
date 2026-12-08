@@ -1,0 +1,10 @@
+This package is based on ebouther/opencode-unlimited-proxy
+(https://github.com/ebouther/opencode-unlimited-proxy), MIT licensed —
+see LICENSE.
+
+The gateway engine is the public container image
+ghcr.io/jasonxu114514/opencode2api (GPL-3.0, by jasonxu114514). It is
+referenced as an image only and is not redistributed in this repository.
+
+Using the name "OpenCode" is nominative, to state compatibility.
+No affiliation with or endorsement by OpenCode or Cloudflare is claimed.
