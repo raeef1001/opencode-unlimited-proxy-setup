@@ -2,15 +2,19 @@
 # setup-and-test.sh
 #
 # One-shot setup + test for opencode-unlimited-proxy on a fresh server:
+#   0. Auto-installs missing prerequisites on fresh Debian/Ubuntu
+#      (curl/python3/openssl/Docker+compose; needs root or sudo.
+#      Set OFU_NO_AUTOINSTALL=1 to disable.)
 #   1. Generates stack/.env if missing (random key/password, first free
 #      loopback ports from 8080/8081) and starts the gateway stack
 #   2. Shows this server's public IP(s)
 #   3. Shows the egress IP(s)/blocks the WARP pool is using
 #   4. Shows the free-tier fingerprint the engine sends upstream
 #   5. Runs a free-LLM ping test through the gateway and shows the result
-#   6. Asks yes/no: if yes, opens OpenCode (TUI in a terminal, one-shot
-#      test when stdin is piped) configured ONLY for this gateway, with
-#      its config/cache/state kept inside this folder.
+#   6. If the ping passed, automatically opens OpenCode (TUI in a
+#      terminal, one-shot test when stdin is piped) configured ONLY for
+#      this gateway, config/cache/state inside this folder.
+#      Set NO_OPENCODE=1 to skip the launch.
 #
 # Nothing outside this script's folder is modified by the OpenCode launch
 # (OPENCODE_CONFIG / OPENCODE_CONFIG_DIR / XDG_CACHE_HOME / XDG_DATA_HOME
@@ -42,22 +46,59 @@ if [ ! -f "$STACK/docker-compose.yml" ]; then
     exit 1
 fi
 
-# Preflight: fail early with install instructions, not a cryptic error later.
-MISSING=0
-for cmd in docker curl python3 openssl; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "MISSING: $cmd"
-        MISSING=1
+# Preflight: on a fresh Debian/Ubuntu server, install missing tools
+# (Docker included) automatically. Set OFU_NO_AUTOINSTALL=1 to disable.
+tools_ok() {
+    command -v docker >/dev/null 2>&1 || return 1
+    docker compose version >/dev/null 2>&1 || return 1
+    command -v curl >/dev/null 2>&1 || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    return 0
+}
+if ! tools_ok; then
+    echo "Missing prerequisites (docker/compose/curl/python3/openssl) - installing..."
+    if [ "${OFU_NO_AUTOINSTALL:-0}" = "1" ]; then
+        echo "OFU_NO_AUTOINSTALL=1 set: not installing anything."
+    elif command -v apt-get >/dev/null 2>&1; then
+        SUDO=""
+        if [ "$(id -u)" != "0" ]; then
+            command -v sudo >/dev/null 2>&1 && SUDO="sudo" || {
+                echo "ERROR: need root (or sudo) to install Docker on a fresh server."
+                echo "Re-run as root, or install Docker manually: https://docs.docker.com/engine/install/"
+                exit 1
+            }
+        fi
+        $SUDO apt-get update
+        $SUDO apt-get install -y ca-certificates curl python3 openssl iproute2
+        if ! command -v docker >/dev/null 2>&1; then
+            echo "Installing Docker via the official convenience script..."
+            curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && $SUDO sh /tmp/get-docker.sh || \
+                $SUDO apt-get install -y docker.io docker-compose-v2
+        fi
+        # Start the daemon however this server allows.
+        $SUDO systemctl enable --now docker >/dev/null 2>&1 || $SUDO service docker start >/dev/null 2>&1 || true
+        for _ in $(seq 1 30); do
+            docker info >/dev/null 2>&1 && break
+            sleep 2
+        done
+        if ! docker info >/dev/null 2>&1 && command -v dockerd >/dev/null 2>&1; then
+            echo "No service manager found - starting dockerd in the background..."
+            nohup $SUDO dockerd >"$LOGS/dockerd.log" 2>&1 &
+            for _ in $(seq 1 30); do
+                docker info >/dev/null 2>&1 && break
+                sleep 2
+            done
+        fi
+        if ! docker compose version >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+            $SUDO apt-get install -y docker-compose-v2 >/dev/null 2>&1 || true
+        fi
     fi
-done
-if command -v docker >/dev/null 2>&1 && ! docker compose version >/dev/null 2>&1; then
-    echo "MISSING: docker compose plugin"
-    MISSING=1
 fi
-if [ "$MISSING" = "1" ]; then
+if ! tools_ok; then
     cat <<'EOF'
 
-Install Docker first. On Debian/Ubuntu, as root:
+ERROR: prerequisites still missing. On Debian/Ubuntu, as root:
 
   curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh
   systemctl enable --now docker        # if systemd is available
@@ -68,6 +109,8 @@ Other systems: https://docs.docker.com/engine/install/
 Then run this script again.
 EOF
     exit 1
+else
+    echo "Prerequisites OK (docker, compose, curl, python3, openssl)."
 fi
 
 # Pick a free loopback port at/above $1 (used only for a fresh .env).
@@ -247,12 +290,20 @@ section "4. Result summary"
     fi
 } | tee "$LOGS/last-run-summary.txt"
 
-# ---------------------------------------------------------------- prompt
-section "5. Open OpenCode with this isolated setup?"
-printf 'Open OpenCode now using the isolated gateway above? [y/N] '
-read -r ans || ans=""
-case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
-    y|yes)
+# ------------------------------------------------- open OpenCode (automatic)
+section "5. Open OpenCode with this gateway"
+if [ "$PING_OK" != "1" ]; then
+    echo "Ping test did not pass - not launching OpenCode."
+    echo "The gateway is still running at $BASE/v1 (see summary above; quota resets 00:00 UTC)."
+    echo "Stop it:  (cd \"$STACK\" && docker compose -p $PROJECT down -v)"
+    exit 1
+fi
+if [ "${NO_OPENCODE:-0}" = "1" ]; then
+    echo "NO_OPENCODE=1: skipping OpenCode launch. Gateway is running at $BASE/v1"
+    exit 0
+fi
+echo "Ping passed - opening OpenCode automatically (set NO_OPENCODE=1 to skip)..."
+{
         CFG_DIR="$ROOT_DIR/opencode-home"
         CFG="$CFG_DIR/opencode.jsonc"
         mkdir -p "$CFG_DIR" "$ROOT_DIR/.cache" "$ROOT_DIR/.local/share"
@@ -299,12 +350,4 @@ PY
             echo "opencode run exit code: $rc"
             exit $rc
         fi
-        ;;
-    *)
-        echo "Not launching OpenCode."
-        echo "The isolated gateway is still running at $BASE/v1"
-        echo "Stop it:  (cd \"$STACK\" && docker compose -p $PROJECT down -v)"
-        echo "Delete everything:  rm -rf \"$ROOT_DIR\""
-        [ "$PING_OK" = "1" ] && exit 0 || exit 1
-        ;;
-esac
+} # end automatic-launch block

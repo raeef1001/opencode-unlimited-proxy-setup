@@ -11,7 +11,8 @@ Based on [ebouther/opencode-unlimited-proxy](https://github.com/ebouther/opencod
 
 - Linux server (amd64/arm64)
 - Docker Engine + Compose v2, `git`, `curl`, `python3`, `openssl`
-  - Debian/Ubuntu install (as root):
+  - Debian/Ubuntu: the setup script installs Docker automatically on a
+    fresh server (as root). Manual install:
     `curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh`
 - Outbound TCP 443 and UDP 2408
 - Recommended: a routed IPv6 `/64` (check with
@@ -32,13 +33,19 @@ cd opencode-unlimited-proxy-setup
 
 The script will:
 
-1. Create `stack/.env` with a random API key + dashboard password
-   (first free ports from 8080/8081) and start the gateway.
+1. Install missing prerequisites on a fresh Debian/Ubuntu server
+   (Docker included), create `stack/.env` with a random API key +
+   dashboard password (first free ports from 8080/8081), and start
+   the gateway.
 2. Show this server's public IP and the isolated egress IPs in use.
 3. Show the fingerprint the engine sends upstream.
 4. Run a free-LLM ping test and show the result.
-5. Ask `yes/no` — on yes, it opens OpenCode configured for this
-   gateway (its config/cache stay inside this folder).
+5. Open OpenCode configured for this gateway automatically if the
+   ping passed (its config/cache stay inside this folder; run with
+   `NO_OPENCODE=1` to skip the launch).
+
+That is the whole setup: one command on a fresh server, and it goes
+to running by itself.
 
 Your API key and dashboard password are in `stack/.env`. Never commit
 that file (it is git-ignored).
@@ -95,7 +102,7 @@ cd .. && rm -rf opencode-unlimited-proxy-setup   # from the parent folder
 
 | File | Purpose |
 |---|---|
-| `setup-and-test.sh` | One-shot setup, IP/fingerprint display, ping test, optional OpenCode launch |
+| `setup-and-test.sh` | One-shot fresh-server setup (auto-installs Docker), IP/fingerprint display, ping test, automatic OpenCode launch |
 | `stack/docker-compose.yml` | Generated gateway stack — do not hand-edit; regenerate with `stack/generate-compose.py` |
 | `stack/config.json` | Engine config (anonymous free tier, WARP pool) |
 | `stack/.env.example` | Every environment variable, documented |
