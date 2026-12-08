@@ -95,6 +95,12 @@ cd .. && rm -rf opencode-unlimited-proxy-setup   # from the parent folder
   from a region block and quota exhaustion.
 - **WARP `degraded`/`starting`** in `GET /healthz` — usually blocked
   outbound UDP 2408. Check `docker compose logs` inside `stack/`.
+- **`error creating default "bridge" network: operation not permitted`**
+  in `logs/dockerd*.log` — the machine is an unprivileged container
+  without `NET_ADMIN`. The script retries dockerd with `--bridge=none`
+  (this stack needs no bridge: engine and config-init both use host
+  networking). If dockerd still cannot start, use a VM/VPS with
+  systemd, or a privileged container.
 - **Model not found / `410`** — the name was retired upstream. Query
   `/v1/models` and use a current name.
 

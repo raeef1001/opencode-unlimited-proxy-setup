@@ -83,9 +83,9 @@ ensure_daemon() {
         command -v pkill >/dev/null 2>&1 && pkill dockerd >/dev/null 2>&1 || true
         sleep 2
         if command -v setsid >/dev/null 2>&1; then
-            nohup $SUDO setsid dockerd --storage-driver=vfs --iptables=false >"$LOGS/dockerd-vfs.log" 2>&1 </dev/null &
+            nohup $SUDO setsid dockerd --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none >"$LOGS/dockerd-vfs.log" 2>&1 </dev/null &
         else
-            nohup $SUDO dockerd --storage-driver=vfs --iptables=false >"$LOGS/dockerd-vfs.log" 2>&1 </dev/null &
+            nohup $SUDO dockerd --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none >"$LOGS/dockerd-vfs.log" 2>&1 </dev/null &
         fi
         for _ in $(seq 1 15); do daemon_ok && return 0; sleep 2; done
     fi
@@ -145,7 +145,7 @@ systemd (PID 1 is not systemd), so dockerd cannot start normally.
 Options:
   1. Use a real VM/VPS with systemd (recommended), or a privileged container.
   2. Or start dockerd manually in another terminal and watch its log:
-       dockerd --storage-driver=vfs --iptables=false
+       dockerd --storage-driver=vfs --iptables=false --ip6tables=false --bridge=none
      If that stays up, run this script again.
 EOF
     exit 1
