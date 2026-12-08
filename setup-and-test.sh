@@ -32,6 +32,9 @@ LOGS="$ROOT_DIR/logs"
 PROJECT="ofu-setup"
 PROVIDER="opencode-unlimited-proxy"
 mkdir -p "$LOGS"
+trap 'echo; echo "Interrupted. A background dockerd may still be coming up - just run this script again."; exit 130' INT
+SUDO=""
+if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
 
 section() { printf '\n=== %s ===\n' "$*"; }
 kv() { printf '%-30s %s\n' "$1" "$2"; }
@@ -48,7 +51,7 @@ fi
 
 # Preflight: on a fresh Debian/Ubuntu server, install missing tools
 # (Docker included) automatically. Set OFU_NO_AUTOINSTALL=1 to disable.
-tools_ok() {
+bins_ok() {
     command -v docker >/dev/null 2>&1 || return 1
     docker compose version >/dev/null 2>&1 || return 1
     command -v curl >/dev/null 2>&1 || return 1
@@ -56,7 +59,39 @@ tools_ok() {
     command -v openssl >/dev/null 2>&1 || return 1
     return 0
 }
-if ! tools_ok; then
+daemon_ok() { docker info >/dev/null 2>&1; }
+ensure_daemon() {
+    command -v docker >/dev/null 2>&1 || return 1
+    daemon_ok && return 0
+    echo "Docker daemon is not reachable - trying to start it..."
+    if command -v systemctl >/dev/null 2>&1; then
+        $SUDO systemctl enable --now docker >/dev/null 2>&1 || true
+    fi
+    if ! daemon_ok && command -v service >/dev/null 2>&1; then
+        $SUDO service docker start >/dev/null 2>&1 || true
+    fi
+    for _ in $(seq 1 15); do daemon_ok && return 0; sleep 2; done
+    if ! daemon_ok && command -v dockerd >/dev/null 2>&1; then
+        echo "No working service manager - starting dockerd detached in the background..."
+        if command -v setsid >/dev/null 2>&1; then
+            nohup $SUDO setsid dockerd >"$LOGS/dockerd.log" 2>&1 </dev/null &
+        else
+            nohup $SUDO dockerd >"$LOGS/dockerd.log" 2>&1 </dev/null &
+        fi
+        for _ in $(seq 1 15); do daemon_ok && return 0; sleep 2; done
+        echo "dockerd (default storage) did not come up - retrying with vfs storage (for containers without privileges)..."
+        command -v pkill >/dev/null 2>&1 && pkill dockerd >/dev/null 2>&1 || true
+        sleep 2
+        if command -v setsid >/dev/null 2>&1; then
+            nohup $SUDO setsid dockerd --storage-driver=vfs --iptables=false >"$LOGS/dockerd-vfs.log" 2>&1 </dev/null &
+        else
+            nohup $SUDO dockerd --storage-driver=vfs --iptables=false >"$LOGS/dockerd-vfs.log" 2>&1 </dev/null &
+        fi
+        for _ in $(seq 1 15); do daemon_ok && return 0; sleep 2; done
+    fi
+    return 1
+}
+if ! bins_ok; then
     echo "Missing prerequisites (docker/compose/curl/python3/openssl) - installing..."
     if [ "${OFU_NO_AUTOINSTALL:-0}" = "1" ]; then
         echo "OFU_NO_AUTOINSTALL=1 set: not installing anything."
@@ -76,26 +111,14 @@ if ! tools_ok; then
             curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && $SUDO sh /tmp/get-docker.sh || \
                 $SUDO apt-get install -y docker.io docker-compose-v2
         fi
-        # Start the daemon however this server allows.
-        $SUDO systemctl enable --now docker >/dev/null 2>&1 || $SUDO service docker start >/dev/null 2>&1 || true
-        for _ in $(seq 1 30); do
-            docker info >/dev/null 2>&1 && break
-            sleep 2
-        done
-        if ! docker info >/dev/null 2>&1 && command -v dockerd >/dev/null 2>&1; then
-            echo "No service manager found - starting dockerd in the background..."
-            nohup $SUDO dockerd >"$LOGS/dockerd.log" 2>&1 &
-            for _ in $(seq 1 30); do
-                docker info >/dev/null 2>&1 && break
-                sleep 2
-            done
-        fi
+        # Daemon start is handled by ensure_daemon below.
         if ! docker compose version >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
             $SUDO apt-get install -y docker-compose-v2 >/dev/null 2>&1 || true
         fi
     fi
 fi
-if ! tools_ok; then
+ensure_daemon || true
+if ! bins_ok; then
     cat <<'EOF'
 
 ERROR: prerequisites still missing. On Debian/Ubuntu, as root:
@@ -109,9 +132,25 @@ Other systems: https://docs.docker.com/engine/install/
 Then run this script again.
 EOF
     exit 1
-else
-    echo "Prerequisites OK (docker, compose, curl, python3, openssl)."
 fi
+if ! daemon_ok; then
+    echo "ERROR: Docker is installed but the daemon is not reachable (docker info fails)."
+    for f in "$LOGS"/dockerd*.log; do
+        if [ -f "$f" ]; then echo "--- $f (last 30 lines) ---"; tail -30 "$f"; fi
+    done
+    cat <<'EOF'
+
+This usually means the machine is an unprivileged container without
+systemd (PID 1 is not systemd), so dockerd cannot start normally.
+Options:
+  1. Use a real VM/VPS with systemd (recommended), or a privileged container.
+  2. Or start dockerd manually in another terminal and watch its log:
+       dockerd --storage-driver=vfs --iptables=false
+     If that stays up, run this script again.
+EOF
+    exit 1
+fi
+echo "Prerequisites OK (docker, compose, curl, python3, openssl; daemon reachable)."
 
 # Pick a free loopback port at/above $1 (used only for a fresh .env).
 pick_port() {
